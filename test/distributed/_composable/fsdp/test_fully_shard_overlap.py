@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
+import contextlib
 import copy
 import functools
 import unittest
@@ -9,6 +10,11 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp._fully_shard._fsdp_common import (
+    FSDPMeshInfo,
+    ShardPlacementResult,
+)
+from torch.distributed.tensor import init_device_mesh, Shard
 from torch.distributed.tensor.experimental import implicit_replication
 from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
@@ -26,10 +32,82 @@ from torch.testing._internal.common_utils import (
     run_tests,
     TEST_HPU,
 )
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    ModelArgs,
+    Transformer,
+)
 
 
 device_type = torch.device(get_devtype())
 device_module = torch.get_device_module(device_type)
+
+
+def _time_fn(fn: Callable):
+    start_event = device_module.Event(enable_timing=True)
+    end_event = device_module.Event(enable_timing=True)
+    dist.barrier()
+    device_module.synchronize()
+    start_event.record()
+    fn()
+    end_event.record()
+    device_module.synchronize()
+    return start_event.elapsed_time(end_event)
+
+
+def _median(times: list[float]) -> float:
+    times = sorted(times)
+    return times[len(times) // 2]
+
+
+@contextlib.contextmanager
+def _delayed_foreach_reduce(comm_sleep_ms: int):
+    """Wrap foreach_reduce to add per-PG delay via separate CUDA streams.
+
+    Each process group gets its own delay stream, so delays for different PGs
+    run in parallel.  The RS event returned to FSDP is replaced with a delayed
+    event, making the compute-stream wait (which differs between HEAD and
+    HEAD~1) the distinguishing factor.
+    """
+    import torch.distributed.fsdp._fully_shard._fsdp_param_group as _pg_mod
+
+    orig = _pg_mod.foreach_reduce
+    delay_streams: dict[dist.ProcessGroup, torch.cuda.Stream] = {}
+
+    def wrapped(
+        fsdp_params,
+        unsharded_grads,
+        reduce_scatter_group,
+        reduce_scatter_stream,
+        *args,
+        **kwargs,
+    ):
+        result = orig(
+            fsdp_params,
+            unsharded_grads,
+            reduce_scatter_group,
+            reduce_scatter_stream,
+            *args,
+            **kwargs,
+        )
+        rs_input, rs_event, *rest = result
+
+        if reduce_scatter_group not in delay_streams:
+            delay_streams[reduce_scatter_group] = device_module.Stream()
+        ds = delay_streams[reduce_scatter_group]
+        ds.wait_event(rs_event)
+        with device_module.stream(ds):
+            device_module._sleep(int(comm_sleep_ms * get_cycles_per_ms()))
+            delayed_event = ds.record_event()
+
+        return (rs_input, delayed_event, *rest)
+
+    dist.barrier()
+    _pg_mod.foreach_reduce = wrapped
+    try:
+        yield
+    finally:
+        dist.barrier()
+        _pg_mod.foreach_reduce = orig
 
 
 class TestFullyShardOverlap(FSDPTest):
@@ -276,6 +354,160 @@ class LinearWithSleep(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return nn.functional.relu(Matmul.apply(x, self.weight, self.sleep_ms))
+
+
+class DualParamLinearWithSleep(nn.Module):
+    """Module with two weights for testing per-param mesh overlap.
+
+    weight_a and weight_b can be routed to different FSDP param groups
+    via shard_placement_fn.
+    """
+
+    def __init__(self, dim: int, sleep_ms: int):
+        super().__init__()
+        self.weight_a = nn.Parameter(torch.randn((dim, dim)))
+        self.weight_b = nn.Parameter(torch.randn((dim, dim)))
+        self.sleep_ms = sleep_ms
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return nn.functional.relu(
+            Matmul.apply(x, self.weight_a + self.weight_b, self.sleep_ms)
+        )
+
+
+class TestFullyShardPerParamMeshOverlap(FSDPTest):
+    @property
+    def world_size(self) -> int:
+        return min(8, torch.get_device_module(device_type).device_count())
+
+    @skip_if_rocm_arch_multiprocess(MI200_ARCH)
+    @skip_if_lt_x_gpu(8)
+    @unittest.skipIf(TEST_HPU, "Sleep is not supported on HPU")
+    def test_fully_shard_per_param_mesh_training_overlap(self):
+        """Test that per-param mesh FSDP overlaps RS with backward compute.
+
+        Builds a Transformer with expert parallelism where each layer has two
+        FSDP param groups (DP and expert-FSDP) via shard_placement_fn.
+        Compares the FSDP-overlapped fwd+bwd time against a non-overlapped
+        reference that runs the same compute and collectives sequentially.
+        """
+        ep_degree = 2
+        efsdp_size = self.world_size // ep_degree
+
+        world_mesh = init_device_mesh(
+            device_type.type,
+            (self.world_size,),
+            mesh_dim_names=("world",),
+        )
+        dp_mesh = world_mesh._unflatten(
+            0, (self.world_size,), ("fsdp",)
+        )["fsdp"]
+        sparse_mesh = dp_mesh._unflatten(
+            0, (efsdp_size, ep_degree), ("efsdp", "ep")
+        )
+        ep_mesh = sparse_mesh["ep"]
+        dp_mesh_info = FSDPMeshInfo(mesh=dp_mesh, shard_mesh_dim=0)
+        efsdp_mesh_info = FSDPMeshInfo(
+            mesh=sparse_mesh["efsdp"], shard_mesh_dim=0
+        )
+
+        # Use dimensions large enough that backward compute >> comm time
+        # but small enough to fit unsharded ref_model in GPU memory
+        model_args = ModelArgs(
+            n_layers=4,
+            vocab_size=1024,
+            max_seq_len=256,
+            dim=1024,
+            n_heads=16,
+            dropout_p=0.0,
+            num_experts=8,
+        )
+        torch.manual_seed(42)
+        model = Transformer(model_args)
+        ref_model = copy.deepcopy(model).to(device_type)
+        Transformer.parallelize(
+            model, tp_mesh=None, use_seq_parallel=False, ep_mesh=ep_mesh
+        )
+        Transformer.parallelize(
+            ref_model, tp_mesh=None, use_seq_parallel=False, ep_mesh=ep_mesh
+        )
+
+        for block in model.layers:
+            expert_params = set(block.expert_layer.experts.parameters())
+
+            def _shard_placement_fn(param, _expert_params=expert_params):
+                if param in _expert_params:
+                    return ShardPlacementResult(
+                        placement=Shard(0), mesh_info=efsdp_mesh_info
+                    )
+                return ShardPlacementResult(
+                    placement=Shard(0), mesh_info=dp_mesh_info
+                )
+
+            fully_shard(
+                block, mesh=dp_mesh, shard_placement_fn=_shard_placement_fn
+            )
+        fully_shard(
+            [model.tok_embeddings, model.norm, model.output],
+            mesh=dp_mesh,
+            reshard_after_forward=True,
+        )
+        fully_shard(model, mesh=dp_mesh, reshard_after_forward=True)
+
+        blocks = model.layers
+        for i in range(len(blocks) - 1):
+            blocks[i].set_modules_to_forward_prefetch([blocks[i + 1]])
+        for i in range(1, len(blocks)):
+            blocks[i].set_modules_to_backward_prefetch([blocks[i - 1]])
+
+        inp = torch.randint(
+            0,
+            model_args.vocab_size,
+            (4, model_args.max_seq_len),
+            device=device_type.type,
+        )
+
+        # Reference: same model with EP (same EP collectives) but no FSDP.
+        # Since ref_model has no FSDP, there are no FSDP AG/RS collectives.
+        # If FSDP's AG/RS overlap well with compute, the FSDP model should
+        # not be much slower than the ref model despite the extra collectives.
+        def ref_fwd_bwd():
+            loss = ref_model(inp).sum()
+            loss.backward()
+
+        def fwd_bwd():
+            loss = model(inp).sum()
+            loss.backward()
+
+        # Warmup
+        for _ in range(3):
+            fwd_bwd()
+            model.zero_grad(set_to_none=True)
+        for _ in range(3):
+            ref_fwd_bwd()
+            ref_model.zero_grad(set_to_none=True)
+
+        ref_times = [_time_fn(ref_fwd_bwd) for _ in range(5)]
+        for _ in range(5):
+            ref_model.zero_grad(set_to_none=True)
+
+        fsdp_times = [_time_fn(fwd_bwd) for _ in range(5)]
+        for _ in range(5):
+            model.zero_grad(set_to_none=True)
+
+        ref_time = _median(ref_times)
+        fsdp_time = _median(fsdp_times)
+        # FSDP adds AG/RS collectives on top of the ref model's compute + EP
+        # collectives. If overlap works well, the FSDP overhead should be
+        # small (< 20% of the ref time).
+        overhead_ratio = (fsdp_time - ref_time) / ref_time
+        self.assertLess(
+            overhead_ratio,
+            0.20,
+            f"FSDP overhead {overhead_ratio:.1%} >= 20% of ref time "
+            f"(fsdp={fsdp_time:.1f}ms, ref={ref_time:.1f}ms); "
+            f"reduce-scatter may not be overlapping with backward compute",
+        )
 
 
 if __name__ == "__main__":
